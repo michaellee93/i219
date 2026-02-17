@@ -1,0 +1,12 @@
+[package]
+name = "birdtracker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+memmap2 = "0.9.9"
+libc = "0.2"
+
+[features]
+default = []
+simd = []
