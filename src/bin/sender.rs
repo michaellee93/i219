@@ -192,6 +192,19 @@ fn parse_rent(pkt: &[u8]) -> Option<u64> {
 }
 
 fn dump(samples: &[Sample], stray_replies: usize, stamp_id_mismatches: usize) {
+    let opt = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_default();
+    println!("seq,unknown,tx_hw,rx_hw,rx_sw");
+    for s in samples {
+        println!(
+            "{},{},{},{},{}",
+            s.seq,
+            s.unknown as u8,
+            opt(s.tx_hw),
+            opt(s.rx_hw),
+            opt(s.rx_sw)
+        );
+    }
+
     let unknown: Vec<&Sample> = samples.iter().filter(|s| s.unknown).collect();
     let count = |f: fn(&Sample) -> bool| unknown.iter().filter(|s| f(s)).count();
     eprintln!("sent:                 {}", samples.len());
