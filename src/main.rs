@@ -120,6 +120,15 @@ fn enable_hardware_timestamping(socket: &UdpSocket) -> Result<(), std::io::Error
     Ok(())
 }
 
+fn recv_without_timestamp(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> Result<(usize, RxStamps), std::io::Error> {
+    socket
+        .recv(buf)
+        .map(|x| (x, RxStamps { hw: None, sw: None }))
+}
+
 fn recv_with_timestamp(
     socket: &UdpSocket,
     buf: &mut [u8],
@@ -179,11 +188,15 @@ fn recv_with_timestamp(
 }
 
 fn main() {
+    let enable_ts = std::env::args().all(|x| x != "-nots");
+
     let interface = "enp0s31f6";
 
-    match configure_nic_timestamping(interface) {
-        Ok(_) => eprintln!("NIC hardware timestamping configured"),
-        Err(e) => eprintln!("Warning: Could not configure NIC timestamping: {}", e),
+    if enable_ts {
+        match configure_nic_timestamping(interface) {
+            Ok(_) => eprintln!("NIC hardware timestamping configured"),
+            Err(e) => eprintln!("Warning: Could not configure NIC timestamping: {}", e),
+        }
     }
 
     let socket = UdpSocket::bind("10.0.0.1:6970").unwrap();
@@ -192,27 +205,35 @@ fn main() {
     let dest: SocketAddr = "10.0.0.69:319".parse().unwrap();
     //let dest: SocketAddr = "127.0.0.1:8000".parse().unwrap();
 
-    match enable_hardware_timestamping(&socket) {
-        Ok(_) => eprintln!("Socket timestamping enabled"),
-        Err(e) => eprintln!("Warning: Could not enable socket timestamping: {}", e),
+    if enable_ts {
+        match enable_hardware_timestamping(&socket) {
+            Ok(_) => eprintln!("Socket timestamping enabled"),
+            Err(e) => eprintln!("Warning: Could not enable socket timestamping: {}", e),
+        }
     }
 
     let mut tx_buf = [0u8; 512];
     tx_buf[..PTP_HEADER_LEN].copy_from_slice(&PTP_HEADER);
 
-    const IDLE: std::time::Duration = std::time::Duration::from_secs(3);
+    let IDLE: std::time::Duration = std::time::Duration::from_secs(if enable_ts { 3 } else { 8 });
     socket.set_read_timeout(Some(IDLE)).unwrap();
     let mut records: Vec<Record> = Vec::with_capacity(300_000);
 
+    let recv_func = if enable_ts {
+        recv_with_timestamp
+    } else {
+        recv_without_timestamp
+    };
+
     let mut rx_buf = [0u8; 1024];
     'run: loop {
-        match recv_with_timestamp(&socket, &mut rx_buf) {
+        match recv_func(&socket, &mut rx_buf) {
             Ok((amt, nic_timestamp)) => {
                 let mut parser = NaiveMessageParser::new(&rx_buf[..amt]);
                 let receipt_time_ns = nanos_since_epoch();
 
                 while let Some(res) = parser.parse() {
-                    let parse_time_ns = nanos_since_epoch();
+                    let parse_time_ns = if enable_ts { nanos_since_epoch() } else { 0 };
 
                     match res {
                         Ok(msg) => {
@@ -232,20 +253,22 @@ fn main() {
                                 tx_buf[2..4].copy_from_slice(&(n as u16).to_be_bytes());
                                 socket.send_to(&tx_buf[..n], dest).unwrap();
 
-                                let action_time_ns = nanos_since_epoch();
+                                if enable_ts {
+                                    let action_time_ns = nanos_since_epoch();
 
-                                let (tx_sw, tx_hw) =
-                                    tx_stamp(socket.as_raw_fd(), records.len() as u32);
+                                    let (tx_sw, tx_hw) =
+                                        tx_stamp(socket.as_raw_fd(), records.len() as u32);
 
-                                records.push(Record {
-                                    seq: msg.seq,
-                                    stamps: nic_timestamp,
-                                    receipt: receipt_time_ns,
-                                    parsed: parse_time_ns,
-                                    sent: action_time_ns,
-                                    tx_sw,
-                                    tx_hw,
-                                });
+                                    records.push(Record {
+                                        seq: msg.seq,
+                                        stamps: nic_timestamp,
+                                        receipt: receipt_time_ns,
+                                        parsed: parse_time_ns,
+                                        sent: action_time_ns,
+                                        tx_sw,
+                                        tx_hw,
+                                    });
+                                }
                             }
                         }
                         Err(e) => eprintln!("Parse error: {:?}", e),
@@ -254,7 +277,7 @@ fn main() {
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // read timeout: the sender has gone quiet
-                if !records.is_empty() {
+                if !enable_ts || !records.is_empty() {
                     break 'run;
                 }
             }
