@@ -1,4 +1,19 @@
+extern crate memmap2;
+use birdtracker::birds::{BirdType, NaiveMessageParser};
+use birdtracker::camera;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::net::UdpSocket;
 use std::os::unix::io::AsRawFd;
+
+const PTP_HEADER_LEN: usize = 34;
+const PTP_HEADER: [u8; PTP_HEADER_LEN] = {
+    let mut h = [0u8; PTP_HEADER_LEN];
+    h[0] = 0x01;
+    h[1] = 0x02;
+    h
+};
+
 fn nanos_since_epoch() -> u64 {
     unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
@@ -163,34 +178,302 @@ fn recv_with_timestamp(
     Ok((bytes_received, rx_stamp))
 }
 
-
-#[derive(Clone, Copy)]
-struct RxStamps { hw: Option<u64>, sw: Option<u64> }
-use birdtracker::{birds::{BirdType, NaiveMessageParser}, camera};
-use std::{io::Write, net::UdpSocket};
 fn main() {
-    configure_nic_timestamping("enp0s31f6").unwrap();
+    let interface = "enp0s31f6";
+
+    match configure_nic_timestamping(interface) {
+        Ok(_) => eprintln!("NIC hardware timestamping configured"),
+        Err(e) => eprintln!("Warning: Could not configure NIC timestamping: {}", e),
+    }
+
     let socket = UdpSocket::bind("10.0.0.1:6970").unwrap();
-    enable_hardware_timestamping(&socket).unwrap();
-    let mut rx_buf = [0u8; 1024];
+    //let socket = UdpSocket::bind("127.0.0.1:6970").unwrap();
+
+    let dest: SocketAddr = "10.0.0.69:319".parse().unwrap();
+    //let dest: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+
+    match enable_hardware_timestamping(&socket) {
+        Ok(_) => eprintln!("Socket timestamping enabled"),
+        Err(e) => eprintln!("Warning: Could not enable socket timestamping: {}", e),
+    }
+
     let mut tx_buf = [0u8; 512];
-    loop {
-        let (amt, stamps) = recv_with_timestamp(&socket, &mut rx_buf).unwrap();
-        let receipt = nanos_since_epoch();
-        let mut parser = NaiveMessageParser::new(&rx_buf[..amt]);
-        while let Some(result) = parser.parse() {
-            let parsed = nanos_since_epoch();
-            if let Ok(msg) = result {
-                if let BirdType::Unknown = msg.bird_type {
-                    let rent = camera::Message { seq: msg.seq, timestamp: msg.timestamp, camera_id: 0, rent_seconds: 900 };
-                    let mut cursor = &mut tx_buf[..];
-                    writeln!(cursor, "{rent}").unwrap();
-                    let n = 512 - cursor.len();
-                    socket.send_to(&tx_buf[..n], "10.0.0.69:8000").unwrap();
-                    let sent = nanos_since_epoch();
-                    if let Some(hw) = stamps.hw { println!("nic_to_userspace: {}ns, receipt_to_parse: {}ns, parse_to_action: {}ns", receipt as i64 - hw as i64, parsed as i64 - receipt as i64, sent as i64 - parsed as i64); }
+    tx_buf[..PTP_HEADER_LEN].copy_from_slice(&PTP_HEADER);
+
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(3);
+    socket.set_read_timeout(Some(IDLE)).unwrap();
+    let mut records: Vec<Record> = Vec::with_capacity(300_000);
+
+    let mut rx_buf = [0u8; 1024];
+    'run: loop {
+        match recv_with_timestamp(&socket, &mut rx_buf) {
+            Ok((amt, nic_timestamp)) => {
+                let mut parser = NaiveMessageParser::new(&rx_buf[..amt]);
+                let receipt_time_ns = nanos_since_epoch();
+
+                while let Some(res) = parser.parse() {
+                    let parse_time_ns = nanos_since_epoch();
+
+                    match res {
+                        Ok(msg) => {
+                            if let BirdType::Unknown = msg.bird_type {
+                                let rent = camera::Message {
+                                    seq: msg.seq,
+                                    timestamp: msg.timestamp,
+                                    camera_id: 0,
+                                    rent_seconds: 15 * 60,
+                                };
+                                let n = {
+                                    let total = tx_buf.len();
+                                    let mut cursor = &mut tx_buf[PTP_HEADER_LEN..];
+                                    writeln!(cursor, "{rent}").unwrap();
+                                    total - cursor.len()
+                                };
+                                tx_buf[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+                                socket.send_to(&tx_buf[..n], dest).unwrap();
+
+                                let action_time_ns = nanos_since_epoch();
+
+                                let (tx_sw, tx_hw) =
+                                    tx_stamp(socket.as_raw_fd(), records.len() as u32);
+
+                                records.push(Record {
+                                    seq: msg.seq,
+                                    stamps: nic_timestamp,
+                                    receipt: receipt_time_ns,
+                                    parsed: parse_time_ns,
+                                    sent: action_time_ns,
+                                    tx_sw,
+                                    tx_hw,
+                                });
+                            }
+                        }
+                        Err(e) => eprintln!("Parse error: {:?}", e),
+                    }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // read timeout: the sender has gone quiet
+                if !records.is_empty() {
+                    break 'run;
+                }
+            }
+            Err(e) => {
+                eprintln!("recv error: {}", e);
+            }
+        }
+    }
+
+    dump(&records);
+}
+
+fn tx_stamp(fd: std::os::unix::io::RawFd, expected: u32) -> (Option<u64>, Option<u64>) {
+    let (mut sw, mut hw) = (None, None);
+    loop {
+        if sw.is_some() && hw.is_some() {
+            return (sw, hw);
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: 0,
+            revents: 0,
+        };
+        // POLLERR is always reported
+        if unsafe { libc::poll(&mut pfd, 1, 20) } <= 0 {
+            return (sw, hw);
+        }
+
+        let mut data = [0u8; 64];
+        let mut control = [0u8; 512];
+        let mut iov = libc::iovec {
+            iov_base: data.as_mut_ptr() as *mut libc::c_void,
+            iov_len: data.len(),
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = control.len() as _;
+
+        if unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT) } < 0 {
+            return (sw, hw);
+        }
+
+        let (mut stamp_sw, mut stamp_hw, mut id) = (None, None, None);
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                let c = &*cmsg;
+                if c.cmsg_level == libc::SOL_SOCKET && c.cmsg_type == libc::SO_TIMESTAMPING {
+                    let ts = std::slice::from_raw_parts(
+                        libc::CMSG_DATA(cmsg) as *const libc::timespec,
+                        3,
+                    );
+                    let t = ts[0];
+                    if t.tv_sec != 0 || t.tv_nsec != 0 {
+                        stamp_sw = Some(t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64);
+                    }
+                    let t = ts[2];
+                    if t.tv_sec != 0 || t.tv_nsec != 0 {
+                        stamp_hw = Some(t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64);
+                    }
+                } else if c.cmsg_level == libc::SOL_IP && c.cmsg_type == libc::IP_RECVERR {
+                    let ee = &*(libc::CMSG_DATA(cmsg) as *const libc::sock_extended_err);
+                    if ee.ee_errno == libc::ENOMSG as u32 && ee.ee_origin == 4 {
+                        id = Some(ee.ee_data);
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+
+        match id {
+            Some(i) if i == expected => {
+                sw = sw.or(stamp_sw);
+                hw = hw.or(stamp_hw);
+            }
+            Some(i) if i < expected => continue, // a late stamp for an earlier send
+            _ => return (sw, hw),
+        }
+    }
+}
+
+struct Record {
+    seq: u64,
+    stamps: RxStamps,
+    receipt: u64,
+    parsed: u64,
+    sent: u64,
+    tx_sw: Option<u64>,
+    tx_hw: Option<u64>,
+}
+
+fn dump(records: &[Record]) {
+    eprintln!(
+        "{} replies, {} with a hw stamp, {} with a sw stamp",
+        records.len(),
+        records.iter().filter(|r| r.stamps.hw.is_some()).count(),
+        records.iter().filter(|r| r.stamps.sw.is_some()).count()
+    );
+
+    let d = |a: u64, b: u64| b as i64 - a as i64;
+    summary(
+        "hw -> sw (NIC to kernel)",
+        records
+            .iter()
+            .filter_map(|r| Some(d(r.stamps.hw?, r.stamps.sw?))),
+    );
+    summary(
+        "sw -> receipt (kernel to us)",
+        records
+            .iter()
+            .filter_map(|r| Some(d(r.stamps.sw?, r.receipt))),
+    );
+    summary(
+        "hw -> receipt (nic_to_userspace)",
+        records
+            .iter()
+            .filter_map(|r| Some(d(r.stamps.hw?, r.receipt))),
+    );
+    summary(
+        "receipt -> parsed",
+        records.iter().map(|r| d(r.receipt, r.parsed)),
+    );
+    summary(
+        "parsed -> sent",
+        records.iter().map(|r| d(r.parsed, r.sent)),
+    );
+    summary(
+        "hw -> sent (total)",
+        records.iter().filter_map(|r| Some(d(r.stamps.hw?, r.sent))),
+    );
+    eprintln!(
+        "{} with a tx sw stamp, {} with a tx hw stamp",
+        records.iter().filter(|r| r.tx_sw.is_some()).count(),
+        records.iter().filter(|r| r.tx_hw.is_some()).count()
+    );
+    summary(
+        "parsed -> tx_sw (syscall to doorbell)",
+        records.iter().filter_map(|r| Some(d(r.parsed, r.tx_sw?))),
+    );
+    summary(
+        "tx_sw -> sent (doorbell to syscall return)",
+        records.iter().filter_map(|r| Some(d(r.tx_sw?, r.sent))),
+    );
+    summary(
+        "tx_sw -> tx_hw (true doorbell to wire)",
+        records.iter().filter_map(|r| Some(d(r.tx_sw?, r.tx_hw?))),
+    );
+    summary(
+        "sent -> tx_hw (syscall return to wire)",
+        records.iter().filter_map(|r| Some(d(r.sent, r.tx_hw?))),
+    );
+    summary(
+        "hw -> tx_hw (DUT wire to wire)",
+        records
+            .iter()
+            .filter_map(|r| Some(d(r.stamps.hw?, r.tx_hw?))),
+    );
+}
+
+fn summary(name: &str, values: impl Iterator<Item = i64>) {
+    let mut v: Vec<i64> = values.collect();
+    if v.is_empty() {
+        eprintln!("{name}: no data");
+        return;
+    }
+    v.sort_unstable();
+    let p = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    eprintln!(
+        "{name}: min {} / median {} / p99 {} / p99.9 {} / max {} ns",
+        v[0],
+        p(0.5),
+        p(0.99),
+        p(0.999),
+        v[v.len() - 1]
+    );
+}
+
+#[derive(Clone, Copy)]
+struct RxStamps {
+    hw: Option<u64>,
+    sw: Option<u64>,
+}
+
+mod phc {
+    fn get_phc_clock_id(interface: &str) -> Result<libc::clockid_t, std::io::Error> {
+        use std::fs;
+        use std::path::PathBuf;
+
+        let ptp_path = PathBuf::from(format!("/sys/class/net/{}/device/ptp", interface));
+
+        if let Ok(entries) = fs::read_dir(&ptp_path) {
+            for entry in entries.flatten() {
+                let ptp_name = entry.file_name();
+                let ptp_device = format!("/dev/{}", ptp_name.to_string_lossy());
+
+                // Open the PTP device and get its clock ID
+                use std::os::unix::io::IntoRawFd;
+                let file = std::fs::File::open(&ptp_device)?;
+                let fd = file.into_raw_fd();
+
+                let clock_id = (!(fd as libc::clockid_t) << 3) | 3;
+
+                return Ok(clock_id);
+            }
+        }
+
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No PTP device found for interface",
+        ))
+    }
+
+    fn nanos_since_epoch_phc(clock_id: libc::clockid_t) -> u64 {
+        unsafe {
+            let mut ts: libc::timespec = std::mem::zeroed();
+            libc::clock_gettime(clock_id, &mut ts);
+            (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
         }
     }
 }
