@@ -349,6 +349,22 @@ struct Record {
 }
 
 fn dump(records: &[Record]) {
+    let opt = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_default();
+    println!("seq,hw,sw,receipt,parsed,sent,tx_sw,tx_hw");
+    for r in records {
+        println!(
+            "{},{},{},{},{},{},{},{}",
+            r.seq,
+            opt(r.stamps.hw),
+            opt(r.stamps.sw),
+            r.receipt,
+            r.parsed,
+            r.sent,
+            opt(r.tx_sw),
+            opt(r.tx_hw)
+        );
+    }
+
     eprintln!(
         "{} replies, {} with a hw stamp, {} with a sw stamp",
         records.len(),
