@@ -119,6 +119,20 @@ impl VfioDevice {
         })
     }
 
+    pub fn map_dma_buffer(&self, dma: &crate::dma::DmaBuffer) -> Result<(), VfioError> {
+        let dma_map = VfioIommuType1DmaMap {
+            argsz: std::mem::size_of::<VfioIommuType1DmaMap>() as u32,
+            flags: 3,
+            vaddr: dma.vaddr as u64,
+            iova: dma.iova_base,
+            size: dma.size as u64,
+        };
+        if unsafe { libc::ioctl(self.container.as_raw_fd(), VFIO_IOMMU_MAP_DMA, &dma_map) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
     fn setup_group(container_fd: RawFd, device_id: &str) -> Result<File, VfioError> {
         let group = Self::iommu_group(device_id)?;
 
@@ -204,4 +218,13 @@ const VFIO_GROUP_GET_STATUS: u64 = vfio(3);
 const VFIO_GROUP_SET_CONTAINER: u64 = vfio(4);
 const VFIO_GROUP_GET_DEVICE_FD: u64 = vfio(6);
 const VFIO_DEVICE_GET_REGION_INFO: u64 = vfio(8);
-const VFIO_IOMMU_MAP_DMA: u64 = vfio(13); // for Part 3
+const VFIO_IOMMU_MAP_DMA: u64 = vfio(13);
+
+#[repr(C)]
+struct VfioIommuType1DmaMap {
+    argsz: u32,
+    flags: u32,
+    vaddr: u64,
+    iova: u64,
+    size: u64,
+}
