@@ -12,9 +12,12 @@ fn main() {
             println!("CTRL {:#010x}", bar.read32(0));
             println!("STATUS {:#010x}", bar.read32(8));
             let mut phy = Phy::new(&mut bar);
-            let g = phy.lock().unwrap();
-            println!("PHY ID1 {:06x}", g.read_hv(2, 2).unwrap());
-            println!("PHY ID2 {:06x}", g.read_hv(2, 3).unwrap());
+            {
+                let g = phy.lock().unwrap();
+                println!("PHY ID1 {:06x}", g.read_hv(2, 2).unwrap());
+                println!("PHY ID2 {:06x}", g.read_hv(2, 3).unwrap());
+            }
+            blink_led(&mut phy);
         }
         Err(e) => eprintln!("{:?}", e),
     }
@@ -193,3 +196,142 @@ impl Drop for SwFlagGuard<'_> {
     }
 }
 
+fn blink_led(phy: &mut Phy<'_>) {
+    let off = LedSetting {
+        mode: LedMode::LinkUp,
+        invert: false,
+        blink: false,
+    };
+    let on = LedSetting {
+        mode: LedMode::LinkUp,
+        invert: true,
+        blink: false,
+    };
+
+    let cfgs = vec![
+        LedConfig::new(on, off, off),
+        LedConfig::new(off, on, off),
+        LedConfig::new(on, off, on),
+    ];
+
+    for i in 0..40 {
+        let cfg = if i % 2 == 1 {
+            &LedConfig::new(off, off, off)
+        } else {
+            &cfgs[(i % 6) / 2]
+        };
+
+        {
+            let g = phy.lock().unwrap();
+            g.write_hv(1, 0x1F, 0).unwrap();
+            g.write_hv(1, 30, cfg.pack()).unwrap();
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+struct LedConfig {
+    led0: LedSetting,
+    led1: LedSetting,
+    led2: LedSetting,
+    fast_blink: bool,
+}
+
+impl LedConfig {
+    fn new(led0: LedSetting, led1: LedSetting, led2: LedSetting) -> Self {
+        Self {
+            fast_blink: false,
+            led0,
+            led1,
+            led2,
+        }
+    }
+
+    fn fast_blink(self) -> Self {
+        Self {
+            fast_blink: true,
+            ..self
+        }
+    }
+
+    fn pack(&self) -> u16 {
+        let base: u16 = if self.fast_blink { 0x8000 } else { 0x0 };
+        base | (u16::from(&self.led2) << 10) | (u16::from(&self.led1) << 5) | u16::from(&self.led0)
+    }
+}
+
+impl Default for LedConfig {
+    fn default() -> Self {
+        Self {
+            led0: LedSetting {
+                mode: LedMode::LinkActivity,
+                invert: false,
+                blink: true,
+            },
+            led1: LedSetting {
+                mode: LedMode::Link1000,
+                invert: false,
+                blink: false,
+            },
+            led2: LedSetting {
+                mode: LedMode::Link100,
+                invert: false,
+                blink: false,
+            },
+            fast_blink: Default::default(),
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct LedSetting {
+    mode: LedMode,
+    invert: bool,
+    blink: bool,
+}
+impl LedSetting {
+    fn new(mode: LedMode) -> Self {
+        Self {
+            mode,
+            invert: false,
+            blink: false,
+        }
+    }
+
+    fn invert(self) -> Self {
+        Self {
+            invert: !self.invert,
+            blink: false,
+            ..self
+        }
+    }
+
+    fn blink(self) -> Self {
+        Self {
+            invert: false,
+            blink: true,
+            ..self
+        }
+    }
+}
+
+impl From<&LedSetting> for u16 {
+    fn from(value: &LedSetting) -> Self {
+        let blink = if value.blink { 0b10000 } else { 0 };
+        let invert = if value.invert { 0b1000 } else { 0 };
+        blink | invert | (value.mode as u16)
+    }
+}
+
+#[repr(u16)]
+#[derive(Copy, Clone)]
+enum LedMode {
+    Link1000 = 0b111,
+    Link100 = 0b110,
+    Link10 = 0b101,
+    LinkActivity = 0b100,
+    Activity = 0b011,
+    LinkUp = 0b010,
+    Link100_1000 = 0b001,
+    Link10_1000 = 0b000,
+}
