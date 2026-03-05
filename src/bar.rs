@@ -6,6 +6,11 @@ pub struct BarMapping {
 
 impl BarMapping {
     #[inline]
+    pub fn read64(&self, reg: usize) -> u64 {
+        unsafe { std::ptr::read_volatile(self.ptr.add(reg) as *const u64) }
+    }
+
+    #[inline]
     pub fn read32(&self, reg: usize) -> u32 {
         unsafe { std::ptr::read_volatile(self.ptr.add(reg) as *const u32) }
     }
