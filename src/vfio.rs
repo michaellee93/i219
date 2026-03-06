@@ -1,12 +1,18 @@
 use crate::bar::BarMapping;
+use crate::dma::DmaBuffer;
 use std::ffi::CString;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::os::fd::OwnedFd;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::raw::c_void;
+use std::time::Duration;
+
+const PCI_COMMAND_MASTER: u16 = (1 << 2);
+const PCI_COMMAND_MEMORY: u16 = (1 << 1);
 
 pub struct VfioDevice {
-    device: OwnedFd,
+    pub device: OwnedFd,
     group: File,
     container: File,
 }
@@ -88,15 +94,60 @@ impl VfioDevice {
             return Err(std::io::Error::last_os_error().into());
         }
 
-        if region.flags & VFIO_REGION_INFO_FLAG_MMAP == 0 {
-            return Err(VfioError::CannotMmapBarRegion);
+        Ok(region)
+    }
+
+    fn config_read16(&self, offset: u64) -> Result<u16, VfioError> {
+        let mut buf = [0u8; 2];
+        let ret = unsafe {
+            libc::pread(
+                self.device.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                2,
+                offset as i64,
+            )
+        };
+        if ret != 2 || ret < 0 {
+            return Err(VfioError::IOError(std::io::Error::last_os_error()));
         }
 
-        Ok(region)
+        Ok(u16::from_le_bytes(buf))
+    }
+
+    fn config_write16(&self, offset: u64, data: u16) -> Result<(), VfioError> {
+        let ret = unsafe {
+            libc::pwrite(
+                self.device.as_raw_fd(),
+                data.to_le_bytes().as_mut_ptr() as *mut libc::c_void,
+                2,
+                offset as i64,
+            )
+        };
+        if ret != 2 || ret < 0 {
+            return Err(VfioError::IOError(std::io::Error::last_os_error()));
+        }
+
+        Ok(())
+    }
+    pub fn enable_device(&self) -> Result<(), VfioError> {
+        let region_info = self.get_region_info(7)?;
+        let cmd = self.config_read16(region_info.offset + 0x04)?;
+        self.config_write16(region_info.offset + 0x04, cmd | PCI_COMMAND_MEMORY)?;
+        Ok(())
+    }
+
+    pub fn enable_bus_mastering(&self) -> Result<(), VfioError> {
+        let region_info = self.get_region_info(7)?;
+        let cmd = self.config_read16(region_info.offset + 0x04)?;
+        self.config_write16(region_info.offset + 0x04, cmd | PCI_COMMAND_MASTER)?;
+        Ok(())
     }
 
     pub fn map_bar(&self, index: u32) -> Result<BarMapping, VfioError> {
         let region_info = self.get_region_info(index)?;
+        if region_info.flags & VFIO_REGION_INFO_FLAG_MMAP == 0 {
+            return Err(VfioError::CannotMmapBarRegion);
+        }
 
         let ptr = unsafe {
             libc::mmap(
@@ -117,20 +168,6 @@ impl VfioDevice {
             ptr: ptr as *mut u8,
             size: region_info.size as usize,
         })
-    }
-
-    pub fn map_dma_buffer(&self, dma: &crate::dma::DmaBuffer) -> Result<(), VfioError> {
-        let dma_map = VfioIommuType1DmaMap {
-            argsz: std::mem::size_of::<VfioIommuType1DmaMap>() as u32,
-            flags: 3,
-            vaddr: dma.vaddr as u64,
-            iova: dma.iova_base,
-            size: dma.size as u64,
-        };
-        if unsafe { libc::ioctl(self.container.as_raw_fd(), VFIO_IOMMU_MAP_DMA, &dma_map) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(())
     }
 
     fn setup_group(container_fd: RawFd, device_id: &str) -> Result<File, VfioError> {
@@ -170,6 +207,32 @@ impl VfioDevice {
 
         Ok(groupf)
     }
+
+    pub fn map_dma_buffer(&self, dma: &DmaBuffer) -> Result<(), VfioError> {
+        let dma_map = VfioIommuType1DmaMap {
+            argsz: std::mem::size_of::<VfioIommuType1DmaMap>() as u32,
+            flags: VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE,
+            vaddr: dma.vaddr() as u64,
+            iova: dma.iova(),
+            size: dma.size() as u64,
+        };
+
+        let ret = unsafe { libc::ioctl(self.container.as_raw_fd(), VFIO_IOMMU_MAP_DMA, &dma_map) };
+        if ret < 0 {
+            return Err(VfioError::IOError(std::io::Error::last_os_error()));
+        }
+
+        Ok(())
+    }
+}
+
+#[repr(C)]
+struct VfioIommuType1DmaMap {
+    pub argsz: u32,
+    pub flags: u32,
+    pub vaddr: u64, // Process virtual address
+    pub iova: u64,  // Target IO Virtual Address (Device's view)
+    pub size: u64,  // Size of mapping in bytes
 }
 
 #[repr(C)]
@@ -218,13 +281,6 @@ const VFIO_GROUP_GET_STATUS: u64 = vfio(3);
 const VFIO_GROUP_SET_CONTAINER: u64 = vfio(4);
 const VFIO_GROUP_GET_DEVICE_FD: u64 = vfio(6);
 const VFIO_DEVICE_GET_REGION_INFO: u64 = vfio(8);
-const VFIO_IOMMU_MAP_DMA: u64 = vfio(13);
-
-#[repr(C)]
-struct VfioIommuType1DmaMap {
-    argsz: u32,
-    flags: u32,
-    vaddr: u64,
-    iova: u64,
-    size: u64,
-}
+const VFIO_IOMMU_MAP_DMA: u64 = vfio(13); // for Part 3
+const VFIO_DMA_MAP_FLAG_READ: u32 = 1 << 0;
+const VFIO_DMA_MAP_FLAG_WRITE: u32 = 1 << 1;
