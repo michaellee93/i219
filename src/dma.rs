@@ -7,7 +7,7 @@ pub struct DmaBuffer {
     position: usize,
 }
 
-const HUGEPAGE_SIZE: usize = 1 << 22;
+const HUGEPAGE_SIZE: usize = 1 << 21;
 
 impl DmaBuffer {
     pub fn iova(&self) -> u64 {
@@ -96,6 +96,7 @@ pub struct DmaRegion<T> {
     iova: u64,
     ptr: *mut T,
     size: usize,
+    // number of Ts not bytes
     length: usize,
     // TODO: add a lifetime parameter to link the Region lifetime to the Buffer liftime
 }

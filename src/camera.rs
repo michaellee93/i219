@@ -44,6 +44,7 @@ impl<'a> NaiveMessageParser<'a> {
             return None;
         }
 
+        // advance even if parsing fails
         let line = match self.data.iter().position(|&b| b == b'\n') {
             Some(i) => {
                 let line = &self.data[..i];
@@ -130,8 +131,7 @@ mod tests {
 
     #[test]
     fn test_bad_lines() {
-        let mut p =
-            NaiveMessageParser::new(b"RE\nRENT x 1 2 3\nRENT 1 2 3\nRENT 1 2 3 4 5\nRENT 1 2 3 4");
+        let mut p = NaiveMessageParser::new(b"RE\nRENT x 1 2 3\nRENT 1 2 3\nRENT 1 2 3 4 5\nRENT 1 2 3 4");
         assert_eq!(p.parse(), Some(Err(ParseError::BadMagic)));
         assert_eq!(p.parse(), Some(Err(ParseError::Invalid("seq"))));
         assert_eq!(p.parse(), Some(Err(ParseError::Missing("rent_seconds"))));
