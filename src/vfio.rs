@@ -12,7 +12,7 @@ const PCI_COMMAND_MASTER: u16 = (1 << 2);
 const PCI_COMMAND_MEMORY: u16 = (1 << 1);
 
 pub struct VfioDevice {
-    pub device: OwnedFd,
+    device: OwnedFd,
     group: File,
     container: File,
 }
