@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "birdtracker"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "memmap2",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.177"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15,12 +23,4 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "744133e4a0e0a658e1374cf3bf8e415c4052a15a111acd372764c55b4177d490"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "birdtracker"
-version = "0.1.0"
-dependencies = [
- "libc",
- "memmap2",
 ]

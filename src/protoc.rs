@@ -279,6 +279,9 @@ pub struct UdpFrame<T: AsRef<[u8]>> {
 
 impl<T: AsRef<[u8]>> UdpFrame<T> {
     pub fn new_checked(buf: T) -> Result<Self, Error> {
+        if buf.as_ref().len() < udp::HEADER_LEN {
+            return Err(Error::Truncated);
+        }
         let u = Self { buf };
         let l = u.length() as usize;
         if l < udp::HEADER_LEN || l > u.buf.as_ref().len() {

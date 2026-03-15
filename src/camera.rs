@@ -12,9 +12,6 @@ pub struct Message {
     pub rent_seconds: u16,
 }
 
-// Display gives you to_string() for free, and also works with write!/writeln!
-// straight into a `&mut [u8]` (via io::Write) without allocating.
-// It writes no newline: use writeln! on the wire.
 impl fmt::Display for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -47,9 +44,7 @@ impl<'a> NaiveMessageParser<'a> {
             return None;
         }
 
-        // Take one line and move past it *before* parsing it, so a bad
-        // message can never stop the following ones from being read
-        // (and can never make parse() return the same error forever).
+        // advance even if parsing fails
         let line = match self.data.iter().position(|&b| b == b'\n') {
             Some(i) => {
                 let line = &self.data[..i];

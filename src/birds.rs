@@ -63,8 +63,7 @@ impl<'a> NaiveMessageParser<'a> {
             return None;
         }
 
-        // Take one line and move past it *before* parsing it, so a bad
-        // message can never stop the following ones from being read.
+        // advance even if parsing fails
         let line = match self.data.iter().position(|&b| b == b'\n') {
             Some(i) => {
                 let line = &self.data[..i];
