@@ -47,6 +47,8 @@ pub enum ParseError {
     Invalid(&'static str),
 }
 
+/// Parses `BIRD <seq> <timestamp> <lat> <lon> <TYPE> <comment>\n` lines.
+/// The comment is the rest of the line and may contain spaces.
 pub struct NaiveMessageParser<'a> {
     data: &'a [u8],
 }
@@ -61,6 +63,8 @@ impl<'a> NaiveMessageParser<'a> {
             return None;
         }
 
+        // Take one line and move past it *before* parsing it, so a bad
+        // message can never stop the following ones from being read.
         let line = match self.data.iter().position(|&b| b == b'\n') {
             Some(i) => {
                 let line = &self.data[..i];
@@ -74,6 +78,7 @@ impl<'a> NaiveMessageParser<'a> {
     }
 
     fn message(line: &'a [u8]) -> Result<Message<'a>, ParseError> {
+        // 7 = magic + five fixed fields, then the rest of the line is the comment
         let mut fields = line.splitn(7, |&b| b == b' ');
 
         if fields.next() != Some(MAGIC) {
