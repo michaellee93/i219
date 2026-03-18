@@ -12,6 +12,9 @@ use crate::i219::phy::led;
 use crate::vfio::VfioDevice;
 use phy::Phy;
 
+// TODO: move this somewhere more appropriate.
+const PTP_EV_PORT: u16 = 319;
+
 const PAYLOAD_OFFSET: usize = PTP_OFFSET + protoc::PTP_HEADER_LEN;
 const PTP_OFFSET: usize = UDP_OFFSET + protoc::UDP_HEADER_LEN;
 const UDP_OFFSET: usize = IPV4_OFFSET + protoc::IPV4_HEADER_LEN;
@@ -26,6 +29,11 @@ struct RxRing<const N: usize> {
     ring: DmaRegion<RxDescriptorExtended>,
     bufs: DmaRegion<[u8; 2048]>,
     next_to_clean: usize,
+}
+
+struct RxPacket<'a> {
+    data: &'a [u8],
+    hw_timestamped: bool,
 }
 
 impl<const N: usize> RxRing<N> {
@@ -49,7 +57,7 @@ impl<const N: usize> RxRing<N> {
         rx
     }
 
-    fn claim(&self) -> Option<&[u8]> {
+    fn claim(&self) -> Option<RxPacket<'_>> {
         let upper =
             unsafe { read_volatile(addr_of!((*self.ring.ptr_of(self.next_to_clean)).upper)) };
         if upper & 1 == 0 {
@@ -58,7 +66,10 @@ impl<const N: usize> RxRing<N> {
         let length = (upper >> 32) as u16 as usize;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         let buf = unsafe { &*self.bufs.ptr_of(self.next_to_clean) };
-        Some(&buf[0..length])
+        Some(RxPacket {
+            data: &buf[0..length],
+            hw_timestamped: upper & (1 << 8) != 0,
+        })
     }
 
     // returns the slot just released, which is safe to write to RDT
@@ -112,7 +123,7 @@ impl<const N: usize> TxRing<N> {
         Some(unsafe { &mut *self.bufs.ptr_of(self.next_to_use) })
     }
 
-    fn commit(&mut self, len: usize) -> u32 {
+    fn commit(&mut self, len: usize, extra_flags: u64) -> u32 {
         let slot = self.next_to_use;
         let iova = self.bufs.iova_of(slot);
         let desc = self.desc_mut(slot);
@@ -122,6 +133,7 @@ impl<const N: usize> TxRing<N> {
             | reg::TXD_CMD_RS
             | reg::TXD_CMD_EOP
             | reg::TXD_CMD_IFCS) as u64
+            | extra_flags
             | len as u64;
         self.next_to_use = (slot + 1) & (N - 1);
         self.next_to_use as u32
@@ -205,6 +217,7 @@ mod reg {
     //#define E1000_TXD_CMD_IP     0x02000000 /* IP packet */
     //#define E1000_TXD_CMD_TSE    0x04000000 /* TCP Seg enable */
     //#define E1000_TXD_STAT_TC    0x00000004 /* Tx Underrun */
+    pub const TXD_EXTCMD_TSTAMP: u32 = 0x00000010; /* IEEE1588 Timestamp packet */
     //
     ///* Transmit Control */
     //#define E1000_TCTL_EN     0x00000002    /* enable Tx */
@@ -242,6 +255,34 @@ mod reg {
     pub const MPRC: usize = 0x0407C; /* Multicast Packets Rx Count - R/clr */
     pub const MPC: usize = 0x04010; /* Missed Packet Count - R/clr */
 
+    // timestamp
+    pub const TIMINCA: Register = 0x0B608; /* Increment attributes register - RW */
+    pub const INCPERIOD_24MHZ: u32 = 0x03;
+    pub const INCVALUE_24MHZ: u32 = 0x7D;
+    pub const INCVALUE_SHIFT_24MHZ: u32 = 0x0E;
+    pub const INCVALUE_MASK: u32 = 0xFFFFFF;
+    pub const INCPERIOD_SHIFT: u32 = 0x18;
+
+    pub const TSYNCTXCTL: Register = 0xB614;
+    pub const TSYNCTXCTL_ENABLED: u32 = 0x10;
+    pub const TSYNCTXCTL_VALID: u32 = 0x01;
+
+    // enable rx hw ts
+    pub const TSYNCRXCTL: Register = 0xB620;
+    pub const TSYNCRXCTL_ENABLED: u32 = 0x10;
+    pub const TSYNCRXCTL_TYPE_MASK: u32 = 0xE;
+    pub const TSYNCRXCTL_TYPE_ALL: u32 = 0x08;
+    pub const ETH_P_1588: u32 = 0x88F7;
+
+    pub const RXSTMPL: Register = 0x0B624; /* Rx timestamp Low - RO */
+    pub const RXSTMPH: Register = 0x0B628; /* Rx timestamp High - RO */
+    pub const RXMTRL: Register = 0xB634;
+    pub const RXUDP: Register = 0xB638;
+
+    // tx
+    pub const TXSTMPL: Register = 0xB618;
+    pub const TXSTMPH: Register = 0xB61C;
+
     // tx
     pub const TDBAL: Register = 0x03800;
     pub const TDBAH: Register = 0x03804;
@@ -270,6 +311,9 @@ mod reg {
     pub const STATUS: Register = 0x08;
     pub const STATUS_LU: u32 = 0x2;
 
+    pub const SYSTIML: Register = 0x0B600; /* System time register Low - RO */
+    pub const SYSTIMH: Register = 0x0B604; /* System time register High - RO */
+
     pub const CONTROL: Register = 0x00;
 }
 
@@ -281,7 +325,13 @@ pub struct I219<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> {
     tx_ring: TxRing<TX_RING_SIZE>,
     udp_endpoint: UdpEndpoint,
 
+    // timestamps
+    timestamping: bool,
+    pub measurements: Vec<(Option<u64>, u64, u64, Option<u64>)>,
+    waiting_tx: Option<usize>,
+
     pub tx_dropped: usize,
+
 }
 
 pub struct UdpEndpoint {
@@ -298,7 +348,11 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
         RX_RING_SIZE >= Self::RX_BATCH_SIZE as usize && Self::RX_BATCH_SIZE.is_power_of_two()
     );
 
-    pub fn new(vfio: VfioDevice, udp_endpoint: UdpEndpoint) -> Result<Self, DriverError> {
+    pub fn new(
+        vfio: VfioDevice,
+        udp_endpoint: UdpEndpoint,
+        timestamping: bool,
+    ) -> Result<Self, DriverError> {
         let () = Self::BATCH_OK;
 
         let bar0 = vfio.map_bar(0).map_err(|_| DriverError::BarMapFail(0))?;
@@ -331,10 +385,22 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
             rx_ring,
             tx_ring,
             udp_endpoint,
+
+            timestamping,
+            measurements: if timestamping {
+                Vec::with_capacity(300_000)
+            } else {
+                Vec::new()
+            },
+            waiting_tx: None,
             tx_dropped: 0,
         };
 
         driver.initialise_tx_headers::<TX_RING_SIZE>();
+
+        if driver.timestamping {
+            driver.configure_hw_timestamp()?;
+        }
 
         Ok(driver)
     }
@@ -548,16 +614,88 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
         led::blink_led(&mut phy);
     }
 
+    pub fn bench_mmio_reads(&self, n: u32) {
+        //for (name, r) in [("STATUS", reg::STATUS), ("SYSTIML", reg::SYSTIML)] {
+        for (name, r) in [
+            ("STATUS", reg::STATUS),
+            ("RCTL", reg::RCTL),
+            ("TIMINCA", reg::TIMINCA),
+            ("SYSTIML", reg::SYSTIML),
+            ("SYSTIMH", reg::SYSTIMH),
+            ("RXSTMPL", reg::RXSTMPL),
+            ("RXSTMPH", reg::RXSTMPH),
+            ("TXSTMPL", reg::TXSTMPL),
+            ("TXSTMPH", reg::TXSTMPH),
+        ] {
+            let start = std::time::Instant::now();
+            for _ in 0..n {
+                self.bar0.read32(r);
+            }
+            let ns = start.elapsed().as_nanos() as f64 / n as f64;
+            println!("{name}: {ns:.0} ns per read ({n} reads)");
+        }
+    }
+
+    fn get_systime(&self) -> u64 {
+        let systiml = self.bar0.read32(reg::SYSTIML);
+        let systimh = self.bar0.read32(reg::SYSTIMH) as u64;
+
+        if systiml >= u32::MAX - reg::INCVALUE_MASK {
+            let systiml2 = self.bar0.read32(reg::SYSTIML);
+
+            if systiml as u64 | systimh << 32 > systimh << 32 | systiml2 as u64 {
+                return (self.bar0.read32(reg::SYSTIMH) as u64) << 32 | systiml2 as u64;
+            }
+        }
+        systiml as u64 | systimh << 32
+    }
+
+    #[inline]
+    fn get_timestamp(&self, tt: TimestampType) -> u64 {
+        let raw = match tt {
+            TimestampType::SystemClock => self.get_systime(),
+            //TimestampType::SystemClock => {
+            //    self.bar0.read32(reg::SYSTIML) as u64
+            //        | (self.bar0.read32(reg::SYSTIMH) as u64) << 32
+            //}
+            TimestampType::Rx => {
+                self.bar0.read32(reg::RXSTMPL) as u64
+                    | (self.bar0.read32(reg::RXSTMPH) as u64) << 32
+            }
+            TimestampType::Tx => {
+                self.bar0.read32(reg::TXSTMPL) as u64
+                    | (self.bar0.read32(reg::TXSTMPH) as u64) << 32
+            }
+        };
+        raw >> reg::INCVALUE_SHIFT_24MHZ
+    }
+
     pub fn poll<F: FnMut(&[u8], &mut TxBuf<'_>)>(&mut self, mut f: F) {
         let Some(pkt) = self.rx_ring.claim() else {
+            // collect the TX timestamp if one is pending
+            if let Some(i) = self.waiting_tx {
+                if self.bar0.read32(reg::TSYNCTXCTL) & reg::TSYNCTXCTL_VALID != 0 {
+                    self.measurements[i].3 = Some(self.get_timestamp(TimestampType::Tx));
+                    self.waiting_tx = None;
+                }
+            }
             return;
         };
 
+        let mut measurement = (None, 0, 0, None);
+        if self.timestamping {
+            if pkt.hw_timestamped {
+                measurement.0 = Some(self.get_timestamp(TimestampType::Rx));
+            }
+            measurement.1 = self.get_timestamp(TimestampType::SystemClock);
+        }
+
         'pkt: {
-            let Some(rx_data) = parse_udp(pkt, self.udp_endpoint.local_port) else {
+            let Some(rx_data) = parse_udp(pkt.data, self.udp_endpoint.local_port) else {
                 break 'pkt;
             };
 
+            // only take a TX slot once we know the packet is for us
             let Some(buf) = self.tx_ring.reserve() else {
                 self.tx_dropped += 1;
                 break 'pkt;
@@ -578,9 +716,20 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
             ip.set_total_len((PAYLOAD_OFFSET - IPV4_OFFSET + written) as u16);
             ip.set_header_checksum();
 
-            let tail = self.tx_ring.commit(PAYLOAD_OFFSET + written);
+            let mut flags = 0;
+            if self.timestamping && self.waiting_tx.is_none() {
+                self.waiting_tx = Some(self.measurements.len());
+                flags |= (reg::TXD_EXTCMD_TSTAMP as u64) << 32;
+            }
+
+            let tail = self.tx_ring.commit(PAYLOAD_OFFSET + written, flags);
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             self.bar0.write32(reg::TDT, tail);
+
+            if self.timestamping {
+                measurement.2 = self.get_timestamp(TimestampType::SystemClock);
+                self.measurements.push(measurement);
+            }
         }
 
         let tail = self.rx_ring.release();
@@ -589,6 +738,54 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
             self.bar0.write32(reg::RDT, tail);
         }
     }
+
+    fn configure_hw_timestamp(&self) -> Result<(), DriverError> {
+        let base_timinca = (reg::INCPERIOD_24MHZ << reg::INCPERIOD_SHIFT)
+            | ((reg::INCVALUE_24MHZ << reg::INCVALUE_SHIFT_24MHZ) & reg::INCVALUE_MASK);
+        self.bar0.write32(reg::TIMINCA, base_timinca);
+
+        // enable tx ts
+        let regval = self.bar0.read32(reg::TSYNCTXCTL);
+        self.bar0
+            .write32(reg::TSYNCTXCTL, regval | reg::TSYNCTXCTL_ENABLED);
+        // do the check
+        if self.bar0.read32(reg::TSYNCTXCTL) & (reg::TSYNCTXCTL_ENABLED) == 0 {
+            return Err(DriverError::HwTimestampFailed);
+        }
+
+        // enable rx hw ts
+        let mut regval = self.bar0.read32(reg::TSYNCRXCTL);
+        regval &= !(reg::TSYNCRXCTL_ENABLED | reg::TSYNCRXCTL_TYPE_MASK);
+        regval |= reg::TSYNCRXCTL_ENABLED | reg::TSYNCRXCTL_TYPE_ALL;
+        self.bar0.write32(reg::TSYNCRXCTL, regval);
+        // do the check
+        if self.bar0.read32(reg::TSYNCRXCTL) & (reg::TSYNCRXCTL_ENABLED | reg::TSYNCRXCTL_TYPE_MASK)
+            != (regval & (reg::TSYNCRXCTL_ENABLED | reg::TSYNCRXCTL_TYPE_MASK))
+        {
+            return Err(DriverError::HwTimestampFailed);
+        }
+
+        // This
+        self.bar0.write32(reg::RXMTRL, reg::ETH_P_1588); // tells nic to look for PTP 0x88F7
+
+        // is l4
+        self.bar0.write32(reg::RXUDP, PTP_EV_PORT.to_be() as u32); // might not be need UDP319 for PTP
+
+        // flush??
+        self.bar0.read32(reg::STATUS);
+
+        // clear valid
+        self.bar0.read32(reg::RXSTMPH);
+        self.bar0.read32(reg::TXSTMPH);
+
+        Ok(())
+    }
+}
+
+enum TimestampType {
+    SystemClock,
+    Rx,
+    Tx,
 }
 
 #[derive(Debug)]
@@ -598,6 +795,7 @@ pub enum DriverError {
     Timeout,
     DmaFailed,
     CouldntEnable,
+    HwTimestampFailed,
 }
 
 pub struct TxBuf<'a> {
