@@ -1,6 +1,5 @@
 use std::{
     io::Write,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -54,51 +53,34 @@ impl LatencyStats {
     }
 }
 
-#[repr(u8)]
-enum Ipv4Protocol {
-    ICMP = 1,
-    IGMP = 2,
-    TCP = 6,
-    UDP = 17,
-    ENCAP = 41,
-    OSPF = 89,
-    SCTP = 132,
-}
-
-struct EthHeader {
-    dst_mac: [u8; 6],
-    src_mac: [u8; 6],
-    eth_type: u16,
-}
-
-fn checksum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for chunk in data.chunks(2) {
-        sum += u16::from_be_bytes([chunk[0], (*chunk.get(1).unwrap_or(&0))]) as u32;
-    }
-
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-
-    !(sum as u16)
-}
-
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let enable_ts = args.iter().any(|x| x == "-ts");
+    let bench = args.iter().any(|x| x == "-bench");
+    if enable_ts {
+        println!("enabled timestamping");
+    }
+
     let res = vfio::VfioDevice::new("0000:00:1f.6");
     match res {
         Ok(vfio) => {
             let ep = i219::UdpEndpoint {
-                remote_mac: [0x1c, 0x1b, 0x0d, 0x97, 0x31, 0x75], // alx
-                //remote_mac: [0xF8, 0xBC, 0x12, 0x4C, 0x2F, 0xDE], // t420
+                //remote_mac: [0x1c, 0x1b, 0x0d, 0x97, 0x31, 0x75], // alx
+                //remote_mac: [0xF8, 0xBC, 0x12, 0x4C, 0x2F, 0xDE], // t420 nic0
+                remote_mac: [0xF8, 0xBC, 0x12, 0x4C, 0x2F, 0xE0], // t420 nic1
                 remote_ip: std::net::Ipv4Addr::new(10, 0, 0, 69),
                 remote_port: 319,
                 local_ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
                 local_port: 6970,
             };
 
-            let mut driver: i219::I219<256, 256> = i219::I219::new(vfio, ep).unwrap();
+            let mut driver: i219::I219<256, 256> = i219::I219::new(vfio, ep, enable_ts).unwrap();
             driver.start().unwrap();
+
+            if bench {
+                driver.bench_mmio_reads(100_000);
+                return;
+            }
 
             // driver.blink_led();
 
@@ -117,7 +99,7 @@ fn main() {
                     if last_packs != packs {
                         last_packs = packs;
                         last_good_packet = Instant::now();
-                    } else if last_good_packet.elapsed() > Duration::from_secs(45) {
+                    } else if last_good_packet.elapsed() > Duration::from_secs(5) {
                         break;
                     }
                 }
@@ -144,98 +126,74 @@ fn main() {
                                     break;
                                 }
                             }
-                            //                            total += {
-                            //                                let mut cursor = &mut out[total..];
-                            //                                let before = cursor.len();
-                            //                                .unwrap();
-                            //                                before - cursor.len()
-                            //                            };
                         }
                     }
-
-                    //                    for i in 0..(packet.len() - 1) {
-                    //                        out[i] = packet[packet.len() - 2 - i];
-                    //                    }
-                    //                    out[packet.len() - 1] = b'\n';
-                    //                    out[0..packet.len()]
-                    //                        .copy_from_slice(packet.iter().rev().collect::<Vec<u8>>().as_ref());
-                    //                    let eth = protoc::EthFrame::new_checked(packet).unwrap();
-                    //                    if eth.eth_type() != 0x0800 {
-                    //                        return 0;
-                    //                    }
-                    //                    let ipp = protoc::Ipv4Frame::new_checked(eth.payload()).unwrap();
-                    //                    if ipp.protocol() == 17 {
-                    //                        let u = protoc::UdpFrame::new_checked(ipp.payload()).unwrap();
-                    //                        println!("src {:?}, dst {:?}", u.src_port(), u.dst_port());
-                    //
-                    //                        return 0;
-                    //                    }
-                    //                    if ipp.protocol() != 1 {
-                    //                        return 0;
-                    //                    }
-
-                    //                    if !packet[0..6].iter().all(|x| *x == 0xFF)
-                    //                        || packet[34] != 8
-                    //                        || packet[23] != Ipv4Protocol::ICMP as u8
-                    //                        || (packet[14] & 0xF0) >> 4 != 4
-                    //                    {
-                    //                        return 0;
-                    //                    }
-                    //
-                    //                    out[0..packet.len()].copy_from_slice(packet);
-                    //
-                    //                    // swap macs
-                    //                    out[0..6].copy_from_slice(&packet[6..12]);
-                    //                    out[6..12].copy_from_slice(mac.as_slice());
-                    //
-                    //                    // swap ips
-                    //                    out[26..30].copy_from_slice(&ip);
-                    //                    out[30..34].copy_from_slice(&packet[26..30]); // fine
-                    //                    out[24..26].copy_from_slice(&0u16.to_be_bytes());
-                    //                    //checksum
-                    //                    let cs = checksum(&out[14..34]).to_be_bytes();
-                    //                    out[24..26].copy_from_slice(cs.as_slice());
-                    //
-                    //                    let length = u16::from_be_bytes([packet[16], packet[17]]) - 20;
-                    //
-                    //                    out[36] = 0;
-                    //                    out[37] = 0;
-                    //
-                    //                    // set icmp to 0
-                    //                    out[34] = 0;
-                    //
-                    //                    let imcp_cs = checksum(&out[34..34 + length as usize]).to_be_bytes();
-                    //                    out[36..38].copy_from_slice(&imcp_cs);
-                    //
-                    //                    if let Some(m) = meta {
-                    //                        stats.push((m.hardware_ts, m.enter_driver_ts));
-                    //                    }
-                    //
-                    //                    return packet.len();
                 });
                 if exit {
                     break;
                 }
-                // if packs >= max {
-                //                    let (ls, latency) = driver.get_latency();
-                //                    let outliers: Vec<&(u64, u64)> = latency
-                //                        .iter()
-                //                        .filter(|(sys, rx)| sys - rx > 200_000)
-                //                        .collect();
-                //
-                //                    for outlier in outliers {
-                //                        println!(
-                //                            "TS: {:x}\tSYS {}\tRX {}",
-                //                            (outlier.0 - outlier.1) << 14,
-                //                            outlier.0,
-                //                            outlier.1
-                //                        );
-                //                    }
-                //
-                //                    println!("{:?}", ls);
-                //    break;
-                //}
-                //std::thread::sleep(Duration::from_secs(1));
+            }
+
+            if enable_ts {
+                let n = driver.measurements.len();
+                let rx_missed = driver.measurements.iter().filter(|m| m.0.is_none()).count();
+                let tx_missed = driver.measurements.iter().filter(|m| m.3.is_none()).count();
+                println!("rx ts missed {rx_missed}/{n}");
+                println!("tx ts missed {tx_missed}/{n}");
+
+                // one row per packet, so a missed stamp can't shift the others
+                for (rx_hw, rx_sw, tx_sw, tx_hw) in driver.measurements.iter().take(5) {
+                    println!("\trx: sw/{rx_sw} hw/{rx_hw:?}");
+                    println!("\ttx: sw/{tx_sw} hw/{tx_hw:?}");
+                }
+
+                // per-interval percentiles, in ns; a row only counts when both its stamps exist.
+                // checked_sub drops any out-of-order pair instead of wrapping to a huge u64.
+                let m = &driver.measurements;
+                let mut wire_to_driver: Vec<u64> = m
+                    .iter()
+                    .filter_map(|(rx_hw, rx_sw, _, _)| rx_sw.checked_sub((*rx_hw)?))
+                    .collect();
+                let mut turnaround: Vec<u64> = m
+                    .iter()
+                    .filter_map(|(_, rx_sw, tx_sw, _)| tx_sw.checked_sub(*rx_sw))
+                    .collect();
+                let mut doorbell_to_wire: Vec<u64> = m
+                    .iter()
+                    .filter_map(|(_, _, tx_sw, tx_hw)| (*tx_hw)?.checked_sub(*tx_sw))
+                    .collect();
+
+                for (name, data) in [
+                    ("wire -> driver", &mut wire_to_driver),
+                    ("turnaround", &mut turnaround),
+                    ("doorbell -> wire", &mut doorbell_to_wire),
+                ] {
+                    if data.is_empty() {
+                        println!("{name}: no samples");
+                        continue;
+                    }
+                    let n = data.len();
+                    println!("{name} (n={n}): {:?}", LatencyStats::new(data));
+                }
+
+                let mut turnaround_outliers: Vec<(u64, u64)> = m
+                    .iter()
+                    .filter_map(|(_, rx_sw, tx_sw, _)| {
+                        ((tx_sw - rx_sw) > 200_000).then_some((*rx_sw, *tx_sw))
+                    })
+                    .collect();
+
+                println!("Outliers:");
+                for outlier in turnaround_outliers {
+                    println!(
+                        "turnaround: {:016x}\trx_sw: {:016x}\ttx_sw: {:016x}",
+                        //"turnaround: {}\trx_sw: {}\ttx_sw: {}",
+                        (outlier.1 - outlier.0) << 14,
+                        //(outlier.1 as i64 - outlier.0 as i64) << 14,
+                        outlier.0 << 14,
+                        outlier.1 << 14
+                    );
+                }
             }
         }
         Err(e) => eprintln!("{:?}", e),
