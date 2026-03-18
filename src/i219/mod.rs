@@ -637,8 +637,17 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
     }
 
     fn get_systime(&self) -> u64 {
-        self.bar0.read32(reg::SYSTIML) as u64
-            | (self.bar0.read32(reg::SYSTIMH) as u64) << 32
+        let systiml = self.bar0.read32(reg::SYSTIML);
+        let systimh = self.bar0.read32(reg::SYSTIMH) as u64;
+
+        if systiml >= u32::MAX - reg::INCVALUE_MASK {
+            let systiml2 = self.bar0.read32(reg::SYSTIML);
+
+            if systiml as u64 | systimh << 32 > systimh << 32 | systiml2 as u64 {
+                return (self.bar0.read32(reg::SYSTIMH) as u64) << 32 | systiml2 as u64;
+            }
+        }
+        systiml as u64 | systimh << 32
     }
 
     #[inline]
