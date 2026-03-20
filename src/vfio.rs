@@ -5,14 +5,14 @@ use std::fs::File;
 use std::fs::OpenOptions;
 use std::os::fd::OwnedFd;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::raw::c_void;
-use std::time::Duration;
 
-const PCI_COMMAND_MASTER: u16 = (1 << 2);
-const PCI_COMMAND_MEMORY: u16 = (1 << 1);
+const PCI_COMMAND_MASTER: u16 = 1 << 2;
+const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 
 pub struct VfioDevice {
     device: OwnedFd,
+    // never read, but the group must stay open while we use the device
+    #[allow(dead_code)]
     group: File,
     container: File,
 }
