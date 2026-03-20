@@ -69,7 +69,6 @@ impl DmaBuffer {
         Ok(DmaRegion {
             iova,
             ptr,
-            size,
             length: n,
         })
     }
@@ -95,10 +94,9 @@ pub enum DmaError {
 pub struct DmaRegion<T> {
     iova: u64,
     ptr: *mut T,
-    size: usize,
     // number of Ts not bytes
     length: usize,
-    // TODO: add a lifetime parameter to link the Region lifetime to the Buffer liftime
+    // TODO: add a lifetime parameter to link the Region lifetime to the Buffer lifetime
 }
 
 impl<T> DmaRegion<T> {

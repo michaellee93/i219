@@ -73,11 +73,6 @@ fn mdic_write(
 }
 
 fn acquire_swflag(bar: &bar::BarMapping) -> Result<(), &'static str> {
-    // add this later potentially? Or could model the swflag in the type system
-    //if test_and_set_bit(bar, 2, 1) != 0 {
-    //    return Err("contention");
-    //}
-
     for _ in 0..100 {
         let mut extcnf_ctrl = bar.read32(EXTCNF_CTRL);
         if extcnf_ctrl & EXTCNF_CTRL_SWFLAG == 0 {
@@ -98,8 +93,6 @@ fn acquire_swflag(bar: &bar::BarMapping) -> Result<(), &'static str> {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    // add clear bit with test_and_set_bit
-    // clear_bit(2, ?)
     Err("timeout already locked")
 }
 
@@ -123,7 +116,7 @@ impl<'a> Phy<'a> {
     }
 
     pub fn lock(&mut self) -> Result<SwFlagGuard<'_>, &'static str> {
-        Ok(SwFlagGuard::new(&mut self.bar)?)
+        SwFlagGuard::new(self.bar)
     }
 }
 
@@ -184,6 +177,7 @@ pub mod led {
             }
         }
 
+        #[allow(dead_code)]
         fn fast_blink(self) -> Self {
             Self {
                 fast_blink: true,
@@ -228,6 +222,8 @@ pub mod led {
         invert: bool,
         blink: bool,
     }
+    // the full LED vocabulary from the PHY datasheet; blink_led only uses part of it
+    #[allow(dead_code)]
     impl LedSetting {
         fn new(mode: LedMode) -> Self {
             Self {
@@ -262,6 +258,7 @@ pub mod led {
         }
     }
 
+    #[allow(dead_code)]
     #[repr(u16)]
     #[derive(Copy, Clone)]
     enum LedMode {
@@ -288,7 +285,7 @@ pub mod led {
             blink: false,
         };
 
-        let cfgs = vec![
+        let cfgs = [
             LedConfig::new(on, off, off),
             LedConfig::new(off, on, off),
             LedConfig::new(on, off, on),
@@ -306,16 +303,6 @@ pub mod led {
                 g.write_hv(1, 0, 30, cfg.pack()).unwrap();
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-    }
-}
-
-pub mod bmsr {
-    struct Bmsr(u16);
-
-    impl Bmsr {
-        pub fn link_up(&self) -> bool {
-            self.0 & (1 << 2) == (1 << 2)
         }
     }
 }

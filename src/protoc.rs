@@ -47,6 +47,7 @@ mod icmp {
     pub const TYPE: usize = 0;
     pub const CODE: usize = 1;
     pub const CHECKSUM: Field = 2..4;
+    #[allow(dead_code)]
     pub const REST_OF_HEADER: Field = 4..8;
     pub const HEADER_LEN: usize = 8;
 }

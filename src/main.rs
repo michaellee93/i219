@@ -5,10 +5,12 @@ use std::{
 
 use birdtracker::{
     birds, camera,
-    i219::{self, UdpEndpoint},
+    i219,
     vfio,
 };
 
+// fields are printed through Debug
+#[allow(dead_code)]
 #[derive(Debug)]
 pub struct LatencyStats {
     min: u64,
@@ -19,19 +21,10 @@ pub struct LatencyStats {
 }
 
 impl LatencyStats {
-    fn new(data: &mut Vec<u64>) -> Self {
+    fn new(data: &mut [u64]) -> Self {
         data.sort_unstable();
-        let mut min = u64::MAX;
-        let mut max = 0;
-        for ts in data.iter() {
-            if *ts < min {
-                min = *ts
-            }
-
-            if *ts > max {
-                max = *ts
-            }
-        }
+        let min = data[0];
+        let max = data[data.len() - 1];
 
         let median = if data.len() % 2 == 1 {
             data[(data.len() - 1) / 2]
@@ -65,8 +58,6 @@ fn main() {
     match res {
         Ok(vfio) => {
             let ep = i219::UdpEndpoint {
-                //remote_mac: [0x1c, 0x1b, 0x0d, 0x97, 0x31, 0x75], // alx
-                //remote_mac: [0xF8, 0xBC, 0x12, 0x4C, 0x2F, 0xDE], // t420 nic0
                 remote_mac: [0xF8, 0xBC, 0x12, 0x4C, 0x2F, 0xE0], // t420 nic1
                 remote_ip: std::net::Ipv4Addr::new(10, 0, 0, 69),
                 remote_port: 319,
@@ -82,14 +73,9 @@ fn main() {
                 return;
             }
 
-            // driver.blink_led();
-
             let mut spins: u32 = 0;
             let mut last_packs = 0;
             let mut packs = 0;
-            // let max = 260_000;
-            //let mut stats = Vec::with_capacity(max);
-            //
             let mut last_good_packet = Instant::now();
 
             let mut exit = false;
@@ -176,7 +162,7 @@ fn main() {
                     println!("{name} (n={n}): {:?}", LatencyStats::new(data));
                 }
 
-                let mut turnaround_outliers: Vec<(u64, u64)> = m
+                let turnaround_outliers: Vec<(u64, u64)> = m
                     .iter()
                     .filter_map(|(_, rx_sw, tx_sw, _)| {
                         ((tx_sw - rx_sw) > 200_000).then_some((*rx_sw, *tx_sw))
@@ -187,9 +173,7 @@ fn main() {
                 for outlier in turnaround_outliers {
                     println!(
                         "turnaround: {:016x}\trx_sw: {:016x}\ttx_sw: {:016x}",
-                        //"turnaround: {}\trx_sw: {}\ttx_sw: {}",
                         (outlier.1 - outlier.0) << 14,
-                        //(outlier.1 as i64 - outlier.0 as i64) << 14,
                         outlier.0 << 14,
                         outlier.1 << 14
                     );

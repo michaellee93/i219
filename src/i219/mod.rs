@@ -12,7 +12,7 @@ use crate::i219::phy::led;
 use crate::vfio::VfioDevice;
 use phy::Phy;
 
-// TODO: move this somewhere more appropriate.
+/// UDP port for PTP event messages, the only UDP packets the NIC will timestamp.
 const PTP_EV_PORT: u16 = 319;
 
 const PAYLOAD_OFFSET: usize = PTP_OFFSET + protoc::PTP_HEADER_LEN;
@@ -168,8 +168,9 @@ impl TxDescriptorExtended {
     }
 }
 
-///* Transmit Descriptor */
-//struct e1000_tx_desc {
+// Legacy TX descriptor layout, from e1000e's hw.h, for reference:
+//
+// struct e1000_tx_desc {
 //	__le64 buffer_addr;      /* Address of the descriptor's data buffer */
 //	union {
 //		__le32 data;
@@ -314,12 +315,14 @@ mod reg {
     pub const SYSTIML: Register = 0x0B600; /* System time register Low - RO */
     pub const SYSTIMH: Register = 0x0B604; /* System time register High - RO */
 
-    pub const CONTROL: Register = 0x00;
 }
 
 pub struct I219<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> {
     bar0: BarMapping,
+    // never read, but owning them keeps the DMA mapping and the device open
+    #[allow(dead_code)]
     dma: DmaBuffer,
+    #[allow(dead_code)]
     vfio: VfioDevice,
     rx_ring: RxRing<RX_RING_SIZE>,
     tx_ring: TxRing<TX_RING_SIZE>,
@@ -508,46 +511,10 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
         Err(DriverError::Timeout)
     }
 
-    fn dump_link(&mut self) {
-        {
-            let mut phy = self.get_phy();
-            let g = phy.lock().unwrap();
-            let oem = g.read_hv(1, 0, 25).unwrap();
-            eprintln!("OEM: {:04x}", oem);
-            let bmcr = g.read_hv(2, 0, 0).unwrap();
-            g.write_hv(2, 0, 0, 1 << 15 | bmcr).unwrap();
-
-            std::thread::sleep(Duration::from_secs(5));
-
-            let bmsr = g.read_hv(2, 0, 1).unwrap();
-            eprintln!("BMCR: {:04x}", bmcr);
-            eprintln!("BMSR: {:04x}", bmsr);
-            let bmsr = g.read_hv(2, 0, 1).unwrap();
-            eprintln!("BMSR: {:04x}", bmsr);
-
-            let oem = g.read_hv(1, 0, 25).unwrap();
-            eprintln!("OEM: {:04x}", oem);
-
-            let autoneg = g.read_hv(2, 0, 4).unwrap();
-            eprintln!("AUTONEG: {:04x}", autoneg);
-            let linkpa = g.read_hv(2, 0, 5).unwrap();
-            eprintln!("LINKPA: {:04x}", linkpa);
-            let baset_ctrl = g.read_hv(2, 0, 9).unwrap();
-            eprintln!("1000baset ctrl: {:04x}", baset_ctrl);
-            let baset_status = g.read_hv(2, 0, 10).unwrap();
-            eprintln!("1000baset status: {:04x}", baset_status);
-
-            eprintln!("DAHH {:04x}", g.read_hv(1, 776, 19).unwrap());
-        }
-        println!("STATUS {:#04b}", self.bar0.read32(0x8) & 0xC0);
-        println!("STATUS {:#010x}", self.bar0.read32(0x8));
-    }
-
     pub fn start(&mut self) -> Result<(), DriverError> {
         self.bring_up_link()?;
         self.enable_rx();
         self.enable_tx();
-        //self.dump_link();
         Ok(())
     }
 
@@ -581,7 +548,6 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
             | (reg::COLLISION_DISTANCE << reg::COLD_SHIFT)
             | (reg::COLLISION_THRESHOLD << reg::CT_SHIFT);
         self.bar0.write32(reg::TCTL, tctl);
-        println!("{:08x}", self.bar0.read32(reg::TCTL));
     }
 
     fn enable_rx(&mut self) {
@@ -593,7 +559,6 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
             reg::RCTL,
             rctl | reg::RCTL_EN | reg::RCTL_BAM | reg::RCTL_SECRC,
         );
-        println!("{:08x}", self.bar0.read32(reg::RCTL));
     }
 
     fn get_phy(&mut self) -> Phy<'_> {
@@ -615,7 +580,6 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
     }
 
     pub fn bench_mmio_reads(&self, n: u32) {
-        //for (name, r) in [("STATUS", reg::STATUS), ("SYSTIML", reg::SYSTIML)] {
         for (name, r) in [
             ("STATUS", reg::STATUS),
             ("RCTL", reg::RCTL),
@@ -654,10 +618,6 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
     fn get_timestamp(&self, tt: TimestampType) -> u64 {
         let raw = match tt {
             TimestampType::SystemClock => self.get_systime(),
-            //TimestampType::SystemClock => {
-            //    self.bar0.read32(reg::SYSTIML) as u64
-            //        | (self.bar0.read32(reg::SYSTIMH) as u64) << 32
-            //}
             TimestampType::Rx => {
                 self.bar0.read32(reg::RXSTMPL) as u64
                     | (self.bar0.read32(reg::RXSTMPH) as u64) << 32
@@ -765,13 +725,11 @@ impl<const RX_RING_SIZE: usize, const TX_RING_SIZE: usize> I219<RX_RING_SIZE, TX
             return Err(DriverError::HwTimestampFailed);
         }
 
-        // This
-        self.bar0.write32(reg::RXMTRL, reg::ETH_P_1588); // tells nic to look for PTP 0x88F7
+        // match PTP by EtherType (L2) and by UDP port (L4)
+        self.bar0.write32(reg::RXMTRL, reg::ETH_P_1588);
+        self.bar0.write32(reg::RXUDP, PTP_EV_PORT.to_be() as u32);
 
-        // is l4
-        self.bar0.write32(reg::RXUDP, PTP_EV_PORT.to_be() as u32); // might not be need UDP319 for PTP
-
-        // flush??
+        // a read forces the posted writes out
         self.bar0.read32(reg::STATUS);
 
         // clear valid
@@ -812,6 +770,10 @@ impl<'a> TxBuf<'a> {
         self.length
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
     pub fn truncate(&mut self, idx: usize) {
         self.length = self.length.min(idx);
     }
@@ -833,7 +795,7 @@ impl<'a> io::Write for TxBuf<'a> {
     }
 }
 
-fn parse_udp<'a>(data: &'a [u8], udp_port: u16) -> Option<&'a [u8]> {
+fn parse_udp(data: &[u8], udp_port: u16) -> Option<&[u8]> {
     let Ok(eth) = protoc::EthFrame::new_checked(data) else {
         return None;
     };

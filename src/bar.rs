@@ -1,7 +1,7 @@
 #[derive(Debug)]
 pub struct BarMapping {
-    pub ptr: *mut u8,
-    pub size: usize,
+    pub(crate) ptr: *mut u8,
+    pub(crate) size: usize,
 }
 
 impl BarMapping {
